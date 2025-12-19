@@ -11,34 +11,63 @@ import sys
 from pathlib import Path
 from collections import defaultdict
 
+def extract_all_shapes(content):
+    """
+    Extrae todos los shapes y crea un mapeo de bpmnElement -> shape_id
+    """
+    shape_map = {}
+    
+    # Patrón para encontrar TODOS los BPMNShape (incluidos los que ya tienen ID correcto)
+    all_shapes_pattern = r'<bpmndi:BPMNShape\s+id="([^"]+)"\s+bpmnElement="([^"]+)"'
+    
+    for match in re.finditer(all_shapes_pattern, content):
+        shape_id = match.group(1)
+        bpmn_element = match.group(2)
+        shape_map[bpmn_element] = shape_id
+    
+    return shape_map
+
+def find_edge_endpoints(content, edge_bpmn_element):
+    """
+    Busca el elemento de secuencia (sequence flow) para encontrar origen y destino
+    """
+    # Los edges representan SequenceFlow en BPMN
+    # Buscar el SequenceFlow con el bpmnElement del edge
+    seq_pattern = rf'<bpmn2:sequenceFlow[^>]+id="{re.escape(edge_bpmn_element)}"[^>]*sourceRef="([^"]+)"[^>]*targetRef="([^"]+)"'
+    
+    match = re.search(seq_pattern, content)
+    if match:
+        return match.group(1), match.group(2)  # sourceRef, targetRef
+    
+    # Intenta con el patrón alternativo (atributos en otro orden)
+    seq_pattern2 = rf'<bpmn2:sequenceFlow[^>]+id="{re.escape(edge_bpmn_element)}"[^>]*targetRef="([^"]+)"[^>]*sourceRef="([^"]+)"'
+    match = re.search(seq_pattern2, content)
+    if match:
+        return match.group(2), match.group(1)  # sourceRef, targetRef
+    
+    return None, None
+
 def fix_bpmn_shapes_and_edges(content):
     """
     Corrige todos los shape_null y actualiza las referencias en edges
     """
     
-    # Diccionario para mapear bpmnElement -> nuevo shape ID
-    shape_id_map = {}
-    shapes_fixed = 0
-    
     print("🔧 Paso 1: Corrigiendo BPMNShape elementos...")
     
-    # Patrón para encontrar BPMNShape con shape_null
+    # Primero, corregir todos los shape_null en BPMNShape
     shape_pattern = r'<bpmndi:BPMNShape\s+id="shape_null"\s+bpmnElement="([^"]+)"'
+    shapes_fixed = 0
     
     def replace_shape(match):
         nonlocal shapes_fixed
         bpmn_element = match.group(1)
-        # Crear nuevo ID basado en el bpmnElement (quitar el _ inicial si existe)
+        # Crear nuevo ID basado en el bpmnElement
         clean_element = bpmn_element.lstrip('_')
         new_shape_id = f"shape_{clean_element}"
-        
-        # Guardar el mapeo para corregir edges después
-        shape_id_map[bpmn_element] = new_shape_id
         
         shapes_fixed += 1
         return f'<bpmndi:BPMNShape id="{new_shape_id}" bpmnElement="{bpmn_element}"'
     
-    # Reemplazar todos los shape_null en BPMNShape
     content = re.sub(shape_pattern, replace_shape, content)
     print(f"   ✓ {shapes_fixed} BPMNShape corregidos")
     
@@ -46,98 +75,54 @@ def fix_bpmn_shapes_and_edges(content):
         print("   ℹ No se encontraron shape_null para corregir")
         return content
     
-    # Paso 2: Corregir edges que referencian shape_null
-    print("\n🔧 Paso 2: Corrigiendo BPMNEdge referencias...")
+    # Ahora extraer TODOS los shapes (incluidos los recién corregidos)
+    print("\n🔍 Paso 2: Extrayendo mapeo de shapes...")
+    shape_map = extract_all_shapes(content)
+    print(f"   ✓ Encontrados {len(shape_map)} shapes en total")
+    
+    # Corregir edges que referencian shape_null
+    print("\n🔧 Paso 3: Corrigiendo BPMNEdge referencias...")
     
     edges_fixed = 0
+    edges_not_fixed = []
     
-    # Necesitamos encontrar a qué bpmnElement corresponde cada edge
-    # Para eso, buscamos el edge completo y miramos sus waypoints para inferir la conexión
+    # Patrón para encontrar edges con shape_null en el ID
+    edge_pattern = r'<bpmndi:BPMNEdge\s+id="([^"]*shape_null[^"]*)"\s+bpmnElement="([^"]+)"'
     
-    # Patrón para edges completos que contienen shape_null
-    edge_block_pattern = r'(<bpmndi:BPMNEdge\s+id="[^"]*shape_null[^"]*"\s+bpmnElement="([^"]+)"[^>]*>)(.*?)(</bpmndi:BPMNEdge>)'
-    
-    def replace_edge_block(match):
+    def replace_edge(match):
         nonlocal edges_fixed
-        edge_opening = match.group(1)  # <bpmndi:BPMNEdge ...>
-        edge_bpmn_element = match.group(2)  # bpmnElement del edge
-        edge_content = match.group(3)  # waypoints, etc.
-        edge_closing = match.group(4)  # </bpmndi:BPMNEdge>
+        old_edge_id = match.group(1)
+        edge_bpmn_element = match.group(2)
         
-        # Extraer el ID actual del edge
-        id_match = re.search(r'id="([^"]+)"', edge_opening)
-        if not id_match:
-            return match.group(0)
+        # Buscar el sourceRef y targetRef del sequenceFlow
+        source_ref, target_ref = find_edge_endpoints(content, edge_bpmn_element)
         
-        old_edge_id = id_match.group(1)
-        new_edge_id = old_edge_id
-        
-        # Analizar el ID del edge para identificar origen y destino
-        # Formatos típicos:
-        # - edge_shape_XXX_to_shape_null
-        # - edge_shape_null_to_shape_YYY
-        
-        # Buscar referencias a shape_null y reemplazarlas
-        if '_to_shape_null' in old_edge_id:
-            # El destino es shape_null - necesitamos encontrar cuál
-            # Buscar el shape de origen
-            from_match = re.search(r'edge_(shape_[^_]+(?:_[^_]+)*?)_to_shape_null', old_edge_id)
-            if from_match:
-                from_shape_id = from_match.group(1)
-                
-                # Intentar inferir el destino del edge mirando su bpmnElement
-                # Buscamos qué shape corresponde al endpoint del edge
-                to_shape_id = find_destination_shape(edge_content, shape_id_map, edge_bpmn_element)
-                
-                if to_shape_id:
-                    new_edge_id = f"edge_{from_shape_id}_to_{to_shape_id}"
-                else:
-                    # Si no podemos inferir, usar el bpmnElement del edge
-                    new_edge_id = old_edge_id.replace('shape_null', f'shape_auto_{edges_fixed}')
-        
-        elif 'edge_shape_null_to_' in old_edge_id:
-            # El origen es shape_null
-            to_match = re.search(r'edge_shape_null_to_(shape_.+)', old_edge_id)
-            if to_match:
-                to_shape_id = to_match.group(1)
-                
-                # Intentar inferir el origen
-                from_shape_id = find_source_shape(edge_content, shape_id_map, edge_bpmn_element)
-                
-                if from_shape_id:
-                    new_edge_id = f"edge_{from_shape_id}_to_{to_shape_id}"
-                else:
-                    new_edge_id = old_edge_id.replace('shape_null', f'shape_auto_{edges_fixed}')
-        
+        if source_ref and target_ref:
+            # Obtener los shape IDs correspondientes
+            source_shape_id = shape_map.get(source_ref, f"shape_{source_ref.lstrip('_')}")
+            target_shape_id = shape_map.get(target_ref, f"shape_{target_ref.lstrip('_')}")
+            
+            # Construir el nuevo edge ID
+            new_edge_id = f"edge_{source_shape_id}_to_{target_shape_id}"
+            
+            edges_fixed += 1
+            return f'<bpmndi:BPMNEdge id="{new_edge_id}" bpmnElement="{edge_bpmn_element}"'
         else:
-            # Otros casos con shape_null en medio
-            new_edge_id = old_edge_id.replace('shape_null', f'shape_auto_{edges_fixed}')
-        
-        # Construir el nuevo edge
-        new_edge_opening = edge_opening.replace(f'id="{old_edge_id}"', f'id="{new_edge_id}"')
-        
-        edges_fixed += 1
-        return new_edge_opening + edge_content + edge_closing
+            # No pudimos encontrar los endpoints, marcar para reporte
+            edges_not_fixed.append((old_edge_id, edge_bpmn_element))
+            # Dejar el edge sin cambios
+            return match.group(0)
     
-    content = re.sub(edge_block_pattern, replace_edge_block, content, flags=re.DOTALL)
+    content = re.sub(edge_pattern, replace_edge, content)
+    
     print(f"   ✓ {edges_fixed} BPMNEdge corregidos")
     
+    if edges_not_fixed:
+        print(f"   ⚠ {len(edges_not_fixed)} BPMNEdge no pudieron ser corregidos:")
+        for old_id, bpmn_elem in edges_not_fixed:
+            print(f"      - {old_id} (bpmnElement: {bpmn_elem})")
+    
     return content
-
-def find_destination_shape(edge_content, shape_id_map, edge_bpmn_element):
-    """
-    Intenta inferir el shape de destino analizando los waypoints del edge
-    """
-    # Esta es una aproximación - en un edge, el último waypoint suele ser el destino
-    # Pero sin más contexto es difícil saber exactamente qué shape es
-    # Por ahora retornamos None para usar el fallback
-    return None
-
-def find_source_shape(edge_content, shape_id_map, edge_bpmn_element):
-    """
-    Intenta inferir el shape de origen analizando los waypoints del edge
-    """
-    return None
 
 def validate_no_shape_null(content):
     """Valida que no queden shape_null en el contenido"""
@@ -147,15 +132,16 @@ def validate_no_shape_null(content):
         print(f"\n⚠️  ADVERTENCIA: Aún quedan {count} ocurrencias de 'shape_null'")
         # Buscar dónde están
         lines = content.split('\n')
+        print("   Ubicaciones:")
         for i, line in enumerate(lines, 1):
             if 'shape_null' in line:
-                print(f"   Línea {i}: {line.strip()[:80]}...")
+                print(f"      Línea {i}: {line.strip()[:100]}...")
         return False
     return True
 
 def validate_unique_ids(content):
     """Valida que todos los IDs sean únicos"""
-    # Buscar todos los IDs en elementos BPMN
+    # Buscar todos los IDs en elementos BPMN de diagrama
     id_pattern = r'<(?:bpmndi:BPMNShape|bpmndi:BPMNEdge)\s+id="([^"]+)"'
     ids = re.findall(id_pattern, content)
     
@@ -171,6 +157,17 @@ def validate_unique_ids(content):
             print(f"   - '{id_val}' aparece {count} veces")
         return False
     return True
+
+def show_statistics(content):
+    """Muestra estadísticas del archivo BPMN"""
+    total_shapes = len(re.findall(r'<bpmndi:BPMNShape', content))
+    total_edges = len(re.findall(r'<bpmndi:BPMNEdge', content))
+    total_seq_flows = len(re.findall(r'<bpmn2:sequenceFlow', content))
+    
+    print(f"\n📈 Estadísticas del archivo:")
+    print(f"   • Total BPMNShape: {total_shapes}")
+    print(f"   • Total BPMNEdge: {total_edges}")
+    print(f"   • Total SequenceFlow: {total_seq_flows}")
 
 def main():
     print("\n" + "="*70)
@@ -210,12 +207,16 @@ def main():
         print(f"❌ Error leyendo el archivo: {e}")
         sys.exit(1)
     
+    # Mostrar estadísticas iniciales
+    show_statistics(content)
+    
     # Contar shape_null antes
     count_before = content.count('shape_null')
-    print(f"   Encontradas {count_before} ocurrencias de 'shape_null'\n")
+    print(f"\n🔍 Análisis inicial:")
+    print(f"   • Ocurrencias de 'shape_null': {count_before}")
     
     if count_before == 0:
-        print("✅ El archivo no tiene problemas con 'shape_null'")
+        print("\n✅ El archivo no tiene problemas con 'shape_null'")
         print("   No se requiere corrección\n")
         sys.exit(0)
     
@@ -223,7 +224,7 @@ def main():
     backup_file = input_file.with_suffix('.bpmn.backup')
     try:
         backup_file.write_text(content, encoding='utf-8')
-        print(f"💾 Backup creado: {backup_file.name}\n")
+        print(f"\n💾 Backup creado: {backup_file.name}\n")
     except Exception as e:
         print(f"❌ Error creando backup: {e}")
         sys.exit(1)
@@ -234,6 +235,8 @@ def main():
         fixed_content = fix_bpmn_shapes_and_edges(content)
     except Exception as e:
         print(f"\n❌ Error durante la corrección: {e}")
+        import traceback
+        traceback.print_exc()
         print("   El archivo original no ha sido modificado")
         sys.exit(1)
     
@@ -243,8 +246,8 @@ def main():
     count_after = fixed_content.count('shape_null')
     
     print(f"\n📊 Resumen:")
-    print(f"   • Antes:   {count_before} ocurrencias de 'shape_null'")
-    print(f"   • Después: {count_after} ocurrencias de 'shape_null'")
+    print(f"   • Antes:      {count_before} ocurrencias de 'shape_null'")
+    print(f"   • Después:    {count_after} ocurrencias de 'shape_null'")
     print(f"   • Eliminadas: {count_before - count_after}")
     
     # Validaciones
@@ -268,20 +271,21 @@ def main():
         print("✅ CORRECCIÓN EXITOSA")
         print("\n📋 Siguientes pasos:")
         print(f"   1. Revisa el archivo: {output_file.name}")
-        print("   2. Sube el archivo a Business Central")
-        print("   3. Verifica el diagrama visualmente")
-        print("   4. NO uses la vista 'Diagram' para editar")
-        print("   5. Haz cambios solo en la vista 'Source'")
+        print(f"   2. Compara con el backup: {backup_file.name}")
+        print("   3. Sube el archivo corregido a Business Central")
+        print("   4. Verifica el diagrama visualmente")
+        print("   5. NO uses la vista 'Diagram' para editar")
+        print("   6. Haz cambios solo en la vista 'Source'")
     else:
         print("⚠️  CORRECCIÓN PARCIAL")
         if count_after > 0:
-            print(f"   • Aún quedan {count_after} 'shape_null'")
+            print(f"   • Aún quedan {count_after} ocurrencias de 'shape_null'")
         if not unique_ids:
             print("   • Hay IDs duplicados")
         print("\n💡 Recomendaciones:")
         print("   • Revisa manualmente los casos restantes")
+        print("   • Verifica que los SequenceFlow tengan sourceRef y targetRef")
         print("   • Considera regenerar el diagrama en Business Central")
-        print("   • Contacta al equipo de soporte si el problema persiste")
     
     print("="*70 + "\n")
     
