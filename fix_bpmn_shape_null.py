@@ -1,69 +1,89 @@
 #!/usr/bin/env python3
-"""
-Script genérico para corregir IDs 'shape_null' duplicados en archivos BPMN de jBPM
-Corrige tanto BPMNShape como BPMNEdge manteniendo las posiciones exactas del diagrama.
 
-Uso: python fix_bpmn_shape_null.py archivo.bpmn
-"""
+#-----------------------------------------------------------------------------
+# Script genérico para corregir IDs 'shape_null' duplicados en archivos BPMN de jBPM
+# Corrige tanto BPMNShape como BPMNEdge manteniendo las posiciones exactas del diagrama.
+#
+# Uso: python fix_bpmn_shape_null.py archivo.bpmn
+#-----------------------------------------------------------------------------
 
-import re
-import sys
-from pathlib import Path
-from collections import defaultdict
+import re # Expresiones regulares -> Para buscar y reemplazar patrones en el XML
+import sys # Manejo de argumentos y salida del script
+from pathlib import Path # Manejo de rutas de archivos
+from collections import defaultdict # Para contar ocurrencias de IDs
 
+
+#-------------------------------------------------------------------------------
+# Extrae todos los shapes y crea un mapeo de bpmnElement -> shape_id
+#   -> content : contenido del archivo BPMN
+#   <- shape_map : diccionario {bpmnElement: shape_id}
+#-------------------------------------------------------------------------------
 def extract_all_shapes(content):
-    """
-    Extrae todos los shapes y crea un mapeo de bpmnElement -> shape_id
-    """
+
     shape_map = {}
     
     # Patrón para encontrar TODOS los BPMNShape (incluidos los que ya tienen ID correcto)
     all_shapes_pattern = r'<bpmndi:BPMNShape\s+id="([^"]+)"\s+bpmnElement="([^"]+)"'
     
     for match in re.finditer(all_shapes_pattern, content):
-        shape_id = match.group(1)
-        bpmn_element = match.group(2)
-        shape_map[bpmn_element] = shape_id
+        shape_id = match.group(1) # ID del shape -> Hace referencia al contenido del 1º paréntesis del all_shapes_pattern
+        bpmn_element = match.group(2) # bpmnElement asociado -> Hace referencia al contenido del 2º paréntesis del all_shapes_pattern
+        shape_map[bpmn_element] = shape_id # Mapear bpmnElement al shape_id
     
     return shape_map
 
+
+#-------------------------------------------------------------------------------
+# Busca el elemento de secuencia (sequence flow) para encontrar origen y destino
+#   -> content : contenido del archivo BPMN
+#   -> edge_bpmn_element : bpmnElement del edge (SequenceFlow)
+#   <- (sourceRef, targetRef) : IDs de los elementos de origen y destino
+#-------------------------------------------------------------------------------
 def find_edge_endpoints(content, edge_bpmn_element):
-    """
-    Busca el elemento de secuencia (sequence flow) para encontrar origen y destino
-    """
+
     # Los edges representan SequenceFlow en BPMN
     # Buscar el SequenceFlow con el bpmnElement del edge
     seq_pattern = rf'<bpmn2:sequenceFlow[^>]+id="{re.escape(edge_bpmn_element)}"[^>]*sourceRef="([^"]+)"[^>]*targetRef="([^"]+)"'
     
-    match = re.search(seq_pattern, content)
+    match = re.search(seq_pattern, content) # Buscar coincidencia en el contenido
     if match:
         return match.group(1), match.group(2)  # sourceRef, targetRef
     
     # Intenta con el patrón alternativo (atributos en otro orden)
     seq_pattern2 = rf'<bpmn2:sequenceFlow[^>]+id="{re.escape(edge_bpmn_element)}"[^>]*targetRef="([^"]+)"[^>]*sourceRef="([^"]+)"'
-    match = re.search(seq_pattern2, content)
+    match = re.search(seq_pattern2, content) # Buscar coincidencia en el contenido
     if match:
         return match.group(2), match.group(1)  # sourceRef, targetRef
     
     return None, None
 
+#-------------------------------------------------------------------------------
+# Corrige todos los shape_null y actualiza las referencias en edges
+#   -> content : contenido del archivo BPMN
+#   <- content : contenido corregido del archivo BPMN
+#-------------------------------------------------------------------------------
 def fix_bpmn_shapes_and_edges(content):
-    """
-    Corrige todos los shape_null y actualiza las referencias en edges
-    """
-    
+
     print("🔧 Paso 1: Corrigiendo BPMNShape elementos...")
     
     # Primero, corregir todos los shape_null en BPMNShape
     shape_pattern = r'<bpmndi:BPMNShape\s+id="shape_null"\s+bpmnElement="([^"]+)"'
     shapes_fixed = 0
     
+    # --- Función para reemplazar shape_null con nuevo ID ---
+    # -> match : objeto de coincidencia de re
+    # <- nuevo string reemplazado
     def replace_shape(match):
-        nonlocal shapes_fixed
+        nonlocal shapes_fixed # Permite modificar la variable externa shapes_fixed
         bpmn_element = match.group(1)
+        
+        # __COMENTADO__ para probar con IDs con guiones bajos
         # Crear nuevo ID basado en el bpmnElement
-        clean_element = bpmn_element.lstrip('_')
-        new_shape_id = f"shape_{clean_element}"
+        #clean_element = bpmn_element.lstrip('_')
+        #new_shape_id = f"shape_{clean_element}"
+
+        # __Susutituir por el bloque superior para IDs sin guiones bajos__
+        new_shape_id = f"shape_{bpmn_element}"        
         
         shapes_fixed += 1
         return f'<bpmndi:BPMNShape id="{new_shape_id}" bpmnElement="{bpmn_element}"'
@@ -89,6 +109,9 @@ def fix_bpmn_shapes_and_edges(content):
     # Patrón para encontrar edges con shape_null en el ID
     edge_pattern = r'<bpmndi:BPMNEdge\s+id="([^"]*shape_null[^"]*)"\s+bpmnElement="([^"]+)"'
     
+    # --- Función para reemplazar edge con nuevo ID ---
+    # -> match : objeto de coincidencia de re
+    # <- nuevo string reemplazado
     def replace_edge(match):
         nonlocal edges_fixed
         old_edge_id = match.group(1)
@@ -124,14 +147,19 @@ def fix_bpmn_shapes_and_edges(content):
     
     return content
 
+#-------------------------------------------------------------------------------
+# Valida que no queden shape_null en el contenido
+#   -> content : contenido del archivo BPMN
+#   <- bool : True si no quedan shape_null, False si quedan
+#-------------------------------------------------------------------------------
 def validate_no_shape_null(content):
-    """Valida que no queden shape_null en el contenido"""
-    count = content.count('shape_null')
+
+    count = content.count('shape_null') # Contar ocurrencias de 'shape_null'
     
     if count > 0:
         print(f"\n⚠️  ADVERTENCIA: Aún quedan {count} ocurrencias de 'shape_null'")
         # Buscar dónde están
-        lines = content.split('\n')
+        lines = content.split('\n') # Dividir el contenido en líneas ('\n' como separador)
         print("   Ubicaciones:")
         for i, line in enumerate(lines, 1):
             if 'shape_null' in line:
@@ -139,17 +167,23 @@ def validate_no_shape_null(content):
         return False
     return True
 
+
+#-------------------------------------------------------------------------------
+# Valida que todos los IDs sean únicos
+#   -> content : contenido del archivo BPMN
+#   <- bool : True si todos los IDs son únicos, False si hay duplicados
+#-------------------------------------------------------------------------------
 def validate_unique_ids(content):
-    """Valida que todos los IDs sean únicos"""
+
     # Buscar todos los IDs en elementos BPMN de diagrama
     id_pattern = r'<(?:bpmndi:BPMNShape|bpmndi:BPMNEdge)\s+id="([^"]+)"'
-    ids = re.findall(id_pattern, content)
+    ids = re.findall(id_pattern, content) # Lista de todos los IDs encontrados
     
-    id_counts = defaultdict(int)
+    id_counts = defaultdict(int) # Diccionario para contar ocurrencias de cada ID
     for id_val in ids:
         id_counts[id_val] += 1
     
-    duplicates = {k: v for k, v in id_counts.items() if v > 1}
+    duplicates = {k: v for k, v in id_counts.items() if v > 1} # Filtrar solo los duplicados
     
     if duplicates:
         print("\n⚠️  ADVERTENCIA: IDs duplicados encontrados:")
@@ -158,17 +192,25 @@ def validate_unique_ids(content):
         return False
     return True
 
+
+#-------------------------------------------------------------------------------
+# Muestra estadísticas del archivo BPMN
+#   -> content : contenido del archivo BPMN
+
 def show_statistics(content):
-    """Muestra estadísticas del archivo BPMN"""
-    total_shapes = len(re.findall(r'<bpmndi:BPMNShape', content))
-    total_edges = len(re.findall(r'<bpmndi:BPMNEdge', content))
-    total_seq_flows = len(re.findall(r'<bpmn2:sequenceFlow', content))
+    total_shapes = len(re.findall(r'<bpmndi:BPMNShape', content)) # Cuenta todos los BPMNShape 
+    total_edges = len(re.findall(r'<bpmndi:BPMNEdge', content)) # Cuenta todos los BPMNEdge
+    total_seq_flows = len(re.findall(r'<bpmn2:sequenceFlow', content)) # Cuenta todos los SequenceFlow
     
     print(f"\n📈 Estadísticas del archivo:")
     print(f"   • Total BPMNShape: {total_shapes}")
     print(f"   • Total BPMNEdge: {total_edges}")
     print(f"   • Total SequenceFlow: {total_seq_flows}")
 
+
+#-------------------------------------------------------------------------------
+# Este es el metodo principal
+#-------------------------------------------------------------------------------
 def main():
     print("\n" + "="*70)
     print("  BPMN Shape Null Fixer - Corrector genérico de IDs duplicados")
@@ -184,12 +226,14 @@ def main():
         print("  • Mantiene las posiciones exactas del diagrama")
         sys.exit(1)
     
-    input_file = Path(sys.argv[1])
+    input_file = Path(sys.argv[1]) # Ruta del archivo BPMN que se va a corregir
     
+    # Comprueba que el archivo existe
     if not input_file.exists():
         print(f"❌ Error: El archivo '{input_file}' no existe")
         sys.exit(1)
     
+    # Comprueba que el archivo tiene extensión .bpmn
     if not input_file.suffix.lower() == '.bpmn':
         print(f"⚠️  Advertencia: El archivo no tiene extensión .bpmn")
         response = input("¿Continuar de todas formas? (s/n): ")
@@ -202,7 +246,7 @@ def main():
     # Leer el archivo
     print("📖 Leyendo archivo...")
     try:
-        content = input_file.read_text(encoding='utf-8')
+        content = input_file.read_text(encoding='utf-8') # Lee el fichero como texto UTF-8
     except Exception as e:
         print(f"❌ Error leyendo el archivo: {e}")
         sys.exit(1)
@@ -210,7 +254,7 @@ def main():
     # Mostrar estadísticas iniciales
     show_statistics(content)
     
-    # Contar shape_null antes
+    # Contar shape_null antes de la corrección
     count_before = content.count('shape_null')
     print(f"\n🔍 Análisis inicial:")
     print(f"   • Ocurrencias de 'shape_null': {count_before}")
@@ -220,7 +264,7 @@ def main():
         print("   No se requiere corrección\n")
         sys.exit(0)
     
-    # Hacer backup
+
     backup_file = input_file.with_suffix('.bpmn.backup')
     try:
         backup_file.write_text(content, encoding='utf-8')
@@ -229,7 +273,7 @@ def main():
         print(f"❌ Error creando backup: {e}")
         sys.exit(1)
     
-    # Corregir
+    # Empezar la corrección del archivo bpmn
     print("-" * 70)
     try:
         fixed_content = fix_bpmn_shapes_and_edges(content)
@@ -242,7 +286,7 @@ def main():
     
     print("-" * 70)
     
-    # Contar después
+    # Contar después de la corrección
     count_after = fixed_content.count('shape_null')
     
     print(f"\n📊 Resumen:")
@@ -252,14 +296,14 @@ def main():
     
     # Validaciones
     print("\n🔍 Validando resultado...")
-    no_shape_null = validate_no_shape_null(fixed_content)
-    unique_ids = validate_unique_ids(fixed_content)
+    no_shape_null = validate_no_shape_null(fixed_content) # Verifica que no queden shape_null usando la función definida
+    unique_ids = validate_unique_ids(fixed_content) # Verifica que todos los IDs sean únicos usando la función definida
     
     # Guardar archivo corregido
     output_file = input_file.with_stem(f"{input_file.stem}_fixed")
     
     try:
-        output_file.write_text(fixed_content, encoding='utf-8')
+        output_file.write_text(fixed_content, encoding='utf-8') # Guarda el fichero corregido como UTF-8
         print(f"\n💾 Archivo corregido guardado: {output_file.name}")
     except Exception as e:
         print(f"\n❌ Error guardando archivo corregido: {e}")
@@ -292,5 +336,8 @@ def main():
     # Código de salida
     sys.exit(0 if (count_after == 0 and unique_ids) else 1)
 
+#-------------------------------------------------------------------------------
+# Ejecuta el metodo principal si se llama directamente al script. Si se importa, no hace nada.
+#-------------------------------------------------------------------------------
 if __name__ == "__main__":
     main()
